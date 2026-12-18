@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Black Box AI</title>
+<meta name="claude:search" content="A phone-based accident detector that reads accelerometer data in the browser, detects a hard impact followed by stillness, counts down for a cancel, then prepares an SMS with time and GPS map link. Keeps a local incident log like a flight black box. Student project demo.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#e6eaed;--ink:#14202b;--mute:#5d6b78;--card:#f6f8f9;--line:#c5cdd4;--ora:#f2541b;--ok:#1f8a5b;--safe-t:env(safe-area-inset-top,0px);--safe-b:env(safe-area-inset-bottom,0px);box-sizing:border-box;padding-top:var(--safe-t);padding-bottom:var(--safe-b)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#11181f;--ink:#e8edf1;--mute:#93a1ad;--card:#1a242d;--line:#2c3945;--ora:#ff6a35;--ok:#38b27f}}
+:root[data-theme="dark"]{--bg:#11181f;--ink:#e8edf1;--mute:#93a1ad;--card:#1a242d;--line:#2c3945;--ora:#ff6a35;--ok:#38b27f}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);font-family:Archivo,system-ui,sans-serif}
+main{max-width:520px;margin:0 auto;padding:20px 16px 40px}
+h1{font-weight:800;font-size:28px;margin:0 0 2px;letter-spacing:-.5px}
+.sub{color:var(--mute);margin:0 0 18px;font-size:14px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px}
+label{display:block;font-size:13px;color:var(--mute);margin-bottom:4px}
+input{width:100%;padding:10px;font:inherit;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
+.row{display:flex;gap:10px}.row>*{flex:1}
+button{font:inherit;font-weight:600;padding:12px;border-radius:6px;border:0;cursor:pointer;background:var(--ink);color:var(--bg);width:100%}
+button.go{background:var(--ora);color:#fff}
+button.ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}
+button:focus-visible,input:focus-visible{outline:3px solid var(--ora);outline-offset:2px}
+.gauge{font-size:56px;font-weight:800;line-height:1;font-variant-numeric:tabular-nums}
+.gauge small{font-size:18px;color:var(--mute);font-weight:600}
+.bar{height:8px;background:var(--line);border-radius:4px;overflow:hidden;margin:10px 0}
+.bar i{display:block;height:100%;width:0;background:var(--ok);transition:width .08s}
+.state{font-weight:600}
+canvas{width:100%;height:80px;display:block}
+.log{border-top:1px solid var(--line);padding:10px 0;font-size:14px}
+.log:first-child{border-top:0}
+.muted{color:var(--mute);font-size:13px}
+#alert{position:fixed;inset:0;background:var(--ora);color:#fff;display:none;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;z-index:5}
+#alert.on{display:flex}
+#alert .n{font-size:120px;font-weight:800;line-height:1}
+#alert button{background:#fff;color:#14202b;margin-top:20px;font-size:20px;padding:16px;max-width:360px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Black Box AI</h1>
+  <p class="sub">Keep this page open in the car. It detects a hard impact, asks if you are OK, then prepares an emergency SMS.</p>
+
+  <div class="panel">
+    <label for="num">Emergency contact number</label>
+    <input id="num" type="tel" inputmode="tel" placeholder="e.g. +919876543210">
+    <div style="height:10px"></div>
+    <label for="thr">Impact threshold: <b id="thrv">3.0</b> g (lower = easier to trigger while testing)</label>
+    <input id="thr" type="range" min="1.8" max="6" step="0.1" value="3.0">
+  </div>
+
+  <div class="panel">
+    <div class="gauge"><span id="g">1.00</span> <small>g</small></div>
+    <div class="bar"><i id="bar"></i></div>
+    <canvas id="cv" width="480" height="80"></canvas>
+    <p class="state" id="state">Not monitoring</p>
+    <p class="muted" id="gps">Location: not started</p>
+    <button class="go" id="start">Start monitoring</button>
+    <div style="height:8px"></div>
+    <button class="ghost" id="sim">Simulate a crash (demo)</button>
+  </div>
+
+  <div class="panel">
+    <b>Incident log</b> <span class="muted">(the black box record)</span>
+    <div id="log" style="margin-top:8px"></div>
+    <div style="height:8px"></div>
+    <button class="ghost" id="clr">Clear log</button>
+  </div>
+</main>
+
+<div id="alert" role="alertdialog" aria-live="assertive">
+  <div>Crash detected. Sending alert in</div>
+  <div class="n" id="cd">15</div>
+  <button id="ok">I'm OK, cancel</button>
+</div>
+
+<script>
+(function(){
+  var COUNT=15, buf=[], samples=[], state='idle', lastPos=null, timer=null, audio=null, osc=null;
+  var $=function(i){return document.getElementById(i)};
+  var thr=3.0;
+
+  $('thr').oninput=function(){thr=+this.value;$('thrv').textContent=thr.toFixed(1)};
+  try{$('num').value=localStorage.getItem('bb_num')||''}catch(e){}
+  $('num').onchange=function(){try{localStorage.setItem('bb_num',this.value)}catch(e){}};
+
+  function getLog(){try{return JSON.parse(localStorage.getItem('bb_log')||'[]')}catch(e){return []}}
+  function setLog(l){try{localStorage.setItem('bb_log',JSON.stringify(l))}catch(e){}}
+  function renderLog(){
+    var l=getLog(), h='';
+    if(!l.length){h='<p class="muted">No incidents recorded yet.</p>'}
+    l.slice().reverse().forEach(function(x){
+      h+='<div class="log"><b>'+x.time+'</b> — '+x.result+'<br><span class="muted">Peak '+x.peak+' g, stillness '+x.still+' g, score '+x.score+'/100'+(x.loc?'<br><a href="'+x.loc+'" target="_blank" rel="noopener">Open location on map</a>':'')+'</span></div>';
+    });
+    $('log').innerHTML=h;
+  }
+  $('clr').onclick=function(){setLog([]);renderLog()};
+  renderLog();
+
+  function setState(t){$('state').textContent=t}
+
+  function startGPS(){
+    if(!navigator.geolocation){$('gps').textContent='Location: not supported';return}
+    navigator.geolocation.watchPosition(function(p){
+      lastPos=p.coords;
+      var kmh=p.coords.speed!=null?Math.round(p.coords.speed*3.6):0;
+      $('gps').textContent='Location: '+p.coords.latitude.toFixed(5)+', '+p.coords.longitude.toFixed(5)+' · '+kmh+' km/h';
+    },function(){$('gps').textContent='Location: permission denied or unavailable'},{enableHighAccuracy:true,maximumAge:2000});
+  }
+
+  $('start').onclick=function(){
+    audio=audio||new (window.AudioContext||window.webkitAudioContext)();
+    startGPS();
+    function listen(){window.addEventListener('devicemotion',onMotion);state='watch';setState('Monitoring. Drive safe.');$('start').textContent='Monitoring...';$('start').disabled=true}
+    if(typeof DeviceMotionEvent!=='undefined'&&typeof DeviceMotionEvent.requestPermission==='function'){
+      DeviceMotionEvent.requestPermission().then(function(r){if(r==='granted')listen();else setState('Motion permission denied')}).catch(function(){setState('Motion permission error')});
+    }else if('DeviceMotionEvent' in window){listen()}
+    else setState('This device has no motion sensor. Use the simulate button.');
+  };
+
+  function onMotion(e){
+    var a=e.accelerationIncludingGravity; if(!a||a.x==null)return;
+    var g=Math.sqrt(a.x*a.x+a.y*a.y+a.z*a.z)/9.81;
+    feed(g);
+  }
+
+  var trigAt=0, peak=0, post=[];
+  function feed(g){
+    var t=Date.now();
+    $('g').textContent=g.toFixed(2);
+    $('bar').style.width=Math.min(100,g/6*100)+'%';
+    $('bar').style.background=g>=thr?'var(--ora)':'var(--ok)';
+    buf.push({t:t,g:g}); if(buf.length>300)buf.shift();
+    draw();
+    if(state==='watch'&&g>=thr){state='verify';trigAt=t;peak=g;post=[];setState('Impact detected. Checking for stillness...')}
+    else if(state==='verify'){
+      peak=Math.max(peak,g);
+      if(t-trigAt>1000)post.push(Math.abs(g-1));
+      if(t-trigAt>4000){analyse()}
+    }
+  }
+
+  function analyse(){
+    state='alert'; // lock: one incident = one analysis = one record
+    var still=post.length?post.reduce(function(a,b){return a+b},0)/post.length:0;
+    // Feature scoring: bigger impact + stillness after impact = higher crash score
+    var s1=Math.min(60,(peak-thr)/3*60+30);
+    var s2=still<0.15?40:still<0.4?20:0;
+    var score=Math.round(Math.min(100,s1+s2));
+    window.__f={peak:peak.toFixed(1),still:still.toFixed(2),score:score};
+    if(score>=60)alarm(); else {record('False alarm ignored (phone kept moving)');state='watch';setState('Monitoring. Drive safe.')}
+  }
+
+  function record(res,loc){
+    var f=window.__f||{peak:'-',still:'-',score:'-'};
+    var l=getLog();
+    l.push({time:new Date().toLocaleString(),result:res,peak:f.peak,still:f.still,score:f.score,loc:loc||''});
+    setLog(l);renderLog();
+  }
+
+  function beep(on){
+    if(!audio)return;
+    if(on&&!osc){osc=audio.createOscillator();osc.type='square';osc.frequency.value=880;var gn=audio.createGain();gn.gain.value=.15;osc.connect(gn);gn.connect(audio.destination);osc.start()}
+    if(!on&&osc){try{osc.stop()}catch(e){}osc=null}
+  }
+
+  function alarm(){
+    $('alert').classList.add('on');beep(true);
+    var n=COUNT;$('cd').textContent=n;
+    if(navigator.vibrate)navigator.vibrate([500,300,500,300,500]);
+    timer=setInterval(function(){n--;$('cd').textContent=n;if(n<=0){clearInterval(timer);sendAlert()}},1000);
+  }
+
+  $('ok').onclick=function(){
+    clearInterval(timer);beep(false);$('alert').classList.remove('on');
+    record('Cancelled by user (I am OK)');state='watch';setState('Monitoring. Drive safe.');
+  };
+
+  function sendAlert(){
+    beep(false);
+    var loc=lastPos?'https://maps.google.com/?q='+lastPos.latitude+','+lastPos.longitude:'';
+    var msg='EMERGENCY: Possible road accident detected at '+new Date().toLocaleString()+'. '+(loc?'Location: '+loc:'Location unavailable.')+' Please call me or send help.';
+    var num=($('num').value||'').replace(/\s/g,'');
+    record('ALERT SENT to '+(num||'(no number set)'),loc);
+    var url='sms:'+num+'?&body='+encodeURIComponent(msg);
+    $('cd').textContent='0';
+    var b=$('ok');b.textContent='Tap to open SMS and send';
+    b.onclick=function(){window.location.href=url;setTimeout(function(){$('alert').classList.remove('on');b.textContent="I'm OK, cancel";b.onclick=$('ok').onclick=cancelHandler;state='watch';setState('Alert prepared. Monitoring.')},800)};
+    window.location.href=url;
+  }
+  var cancelHandler=$('ok').onclick;
+
+  $('sim').onclick=function(){
+    audio=audio||new (window.AudioContext||window.webkitAudioContext)();
+    startGPS();
+    state='verify';trigAt=Date.now();peak=4.8;post=[];
+    setState('Simulated impact. Checking for stillness...');
+    var i=0,iv=setInterval(function(){feed(1.02+Math.random()*.04);i++;if(i>60)clearInterval(iv)},80);
+  };
+
+  function draw(){
+    var c=$('cv'),x=c.getContext('2d');x.clearRect(0,0,c.width,c.height);
+    var cs=getComputedStyle(document.documentElement);
+    x.strokeStyle=cs.getPropertyValue('--ora');x.lineWidth=2;x.beginPath();
+    var d=buf.slice(-120);
+    d.forEach(function(p,i){var px=i/119*c.width,py=c.height-Math.min(p.g,6)/6*c.height;i?x.lineTo(px,py):x.moveTo(px,py)});
+    x.stroke();
+  }
+})();
+</script>
+</body>
+</html>

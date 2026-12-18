@@ -1,0 +1,16 @@
+
+== Logistic regression (baseline) ==
+Accuracy : 0.9213
+Precision: 0.9288
+Recall   : 0.9125
+Confusion matrix [TN FP / FN TP]: 372 28 / 35 365
+False-positive rate: 0.07
+
+== Neural network MLP 5-8-1 (used in app) ==
+Accuracy : 0.9962
+Precision: 1.0
+Recall   : 0.9925
+Confusion matrix [TN FP / FN TP]: 400 0 / 3 397
+False-positive rate: 0.0
+
+Saved CrashModel.kt
